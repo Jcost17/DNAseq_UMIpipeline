@@ -1,0 +1,143 @@
+#!/bin/sh
+# Options for PBS
+#PBS -S /bin/sh
+#PBS -N UMI
+#PBS -l nodes=1:ncpus=8
+#PBS -l pmem=30gb
+
+
+# apps contains python3
+#conda activate apps
+export PATH=${PATH}:/data/apps/anaconda3/envs/apps/bin/
+
+
+# toolkits contains java>8
+#conda activate --stack toolkits
+export PATH=${PATH}:/data/apps/anaconda3/envs/toolkits/bin/
+
+# aligners contains bwa mem
+export PATH=${PATH}:/data/apps/anaconda3/envs/aligners/bin/
+
+sample=$SAMPLE
+folder_fastq=$FASTQ_folder
+hg19=/data/bioinfo/JC/DB_repository/ref_genomes/homo_sapiens/ucsc/ucsc-hg19-fasta-master/ucsc.hg19.fasta
+
+mkdir /data/bioinfo/JC/work/ddcfDNA/${sample}/
+mkdir /data/bioinfo/JC/work/ddcfDNA/${sample}/aln
+
+cd ${folder_fastq}/${sample}
+gunzip ${sample}*R1*.fastq.gz
+gunzip ${sample}*R3*.fastq.gz
+
+cat ${sample}*R1*.fastq > /data/bioinfo/JC/work/ddcfDNA/${sample}/aln/read1.fastq
+cat ${sample}*R3*.fastq > /data/bioinfo/JC/work/ddcfDNA/${sample}/aln/read2.fastq
+
+picard FastqToSam \
+FASTQ=/data/bioinfo/JC/work/ddcfDNA/${sample}/aln/read1.fastq \
+FASTQ2=/data/bioinfo/JC/work/ddcfDNA/${sample}/aln/read2.fastq \
+OUTPUT=/data/bioinfo/JC/work/ddcfDNA/${sample}/aln/unmapped_${sample}.bam \
+SAMPLE_NAME=${sample} 
+
+cd /data/bioinfo/JC/work/ddcfDNA/${sample}/aln
+
+cat ${folder_fastq}/${sample}/barcode/*.fastq.gz > ${folder_fastq}/${sample}/barcode/barcode.fastq.gz
+
+## consider molecular barcode in fastq and generate a bam containing UMI information in RX reads group
+java -Xmx8g -jar /data/bioinfo/JC/DB_repository/fgbio-1.3.0.jar \
+AnnotateBamWithUmis -i /data/bioinfo/JC/work/ddcfDNA/${sample}/aln/unmapped_${sample}.bam \
+-f ${folder_fastq}/${sample}/barcode/barcode.fastq.gz \
+-o /data/bioinfo/JC/work/ddcfDNA/${sample}/aln/unmapped_UMI_${sample}.bam
+
+
+picard -Xmx8g SamToFastq I=/data/bioinfo/JC/work/ddcfDNA/${sample}/aln/unmapped_UMI_${sample}.bam \
+F=/data/bioinfo/JC/work/ddcfDNA/${sample}/aln/reads_with_UMI.fastq INTERLEAVE=true
+
+bwa mem -p -t 10 ${hg19} \
+/data/bioinfo/JC/work/ddcfDNA/${sample}/aln/reads_with_UMI.fastq > /data/bioinfo/JC/work/ddcfDNA/${sample}/aln/mapped_${sample}.sam
+
+picard -Xmx4g MergeBamAlignment \
+UNMAPPED=/data/bioinfo/JC/work/ddcfDNA/${sample}/aln/unmapped_UMI_${sample}.bam \
+ALIGNED=/data/bioinfo/JC/work/ddcfDNA/${sample}/aln/mapped_${sample}.sam \
+O=/data/bioinfo/JC/work/ddcfDNA/${sample}/aln/mapped_UMI_${sample}.bam \
+R=${hg19} \
+SO=coordinate ALIGNER_PROPER_PAIR_FLAGS=true MAX_GAPS=-1 \
+ORIENTATIONS=FR VALIDATION_STRINGENCY=SILENT CREATE_INDEX=true
+
+
+## sorting bam by queryname
+java -Xmx8g -jar /data/bioinfo/JC/DB_repository/fgbio-1.3.0.jar \
+  SortBam --input=/data/bioinfo/JC/work/ddcfDNA/${sample}/aln/mapped_UMI_${sample}.bam\
+  --sort-order=Queryname --output /data/bioinfo/JC/work/ddcfDNA/${sample}/aln/mapped_sorted_${sample}.bam
+
+
+## adding MQ parameters to use GroupReadsByUmi
+java -Xmx8g -jar /data/bioinfo/JC/DB_repository/fgbio-1.3.0.jar \
+SetMateInformation \
+-i /data/bioinfo/JC/work/ddcfDNA/${sample}/aln/mapped_sorted_${sample}.bam \
+-o /data/bioinfo/JC/work/ddcfDNA/${sample}/aln/mapped_MQ_${sample}.bam \
+-r ${hg19}
+
+## GroupReadsByUmi method
+## Minimum mapping quality=20 
+## adjacency: a version of the directed adjacency method described in umi_tools 
+## that allows for errors between UMIs but only when there is a count gradient
+java -Xmx8g -jar /data/bioinfo/JC/DB_repository/fgbio-1.3.0.jar \
+GroupReadsByUmi \
+-i /data/bioinfo/JC/work/ddcfDNA/${sample}/aln/mapped_MQ_${sample}.bam \
+-o /data/bioinfo/JC/work/ddcfDNA/${sample}/aln/mapped_Group_UMI_${sample}.bam \
+-m 20 \
+-f /data/bioinfo/JC/work/ddcfDNA/${sample}/aln/${sample}_family_size \
+-s adjacency
+
+## 
+java -Xmx8g -jar /data/bioinfo/JC/DB_repository/fgbio-1.3.0.jar \
+CallMolecularConsensusReads \
+-i /data/bioinfo/JC/work/ddcfDNA/${sample}/aln/mapped_Group_UMI_${sample}.bam \
+-o /data/bioinfo/JC/work/ddcfDNA/${sample}/aln/${sample}.consensusReads.bam \
+--error-rate-post-umi=20 \
+--min-reads=1
+
+picard -Xmx10g SamToFastq I=/data/bioinfo/JC/work/ddcfDNA/${sample}/aln/${sample}.consensusReads.bam \
+F=/data/bioinfo/JC/work/ddcfDNA/${sample}/aln/${sample}_consensusumi.fastq INTERLEAVE=true
+
+bwa mem -p -t 10 ${hg19} \
+/data/bioinfo/JC/work/ddcfDNA/${sample}/aln/${sample}_consensusumi.fastq > /data/bioinfo/JC/work/ddcfDNA/${sample}/aln/${sample}_consensusumi.sam
+
+picard -Xmx4g \
+MergeBamAlignment \
+UNMAPPED=/data/bioinfo/JC/work/ddcfDNA/${sample}/aln/${sample}.consensusReads.bam \
+ALIGNED=/data/bioinfo/JC/work/ddcfDNA/${sample}/aln/${sample}_consensusumi.sam \
+O=/data/bioinfo/JC/work/ddcfDNA/${sample}/aln/${sample}_aligned.bam \
+R=${hg19} \
+SO=coordinate ALIGNER_PROPER_PAIR_FLAGS=true MAX_GAPS=-1 \
+ORIENTATIONS=FR VALIDATION_STRINGENCY=SILENT CREATE_INDEX=true
+
+#-i /data/bioinfo/JC/work/ddcfDNA/${sample}/aln/${sample}.consensusReads.bam \
+
+java -jar -Xmx8g /data/bioinfo/JC/DB_repository/fgbio-1.3.0.jar FilterConsensusReads \
+-i /data/bioinfo/JC/work/ddcfDNA/${sample}/aln/${sample}_aligned.bam \
+-o /data/bioinfo/JC/work/ddcfDNA/${sample}/aln/${sample}_final.bam \
+--ref=${hg19} \
+--reverse-per-base-tags=true \
+--min-reads=2 -E 0.1 -N 30 -e 0.3 -n 0.1
+
+#---------------
+#picard -Xmx10g SamToFastq I=/data/bioinfo/JC/work/ddcfDNA/${sample}/aln/${sample}.consensusReads.filtered.bam \
+#F=/data/bioinfo/JC/work/ddcfDNA/${sample}/aln/${sample}_consensusumi.fastq INTERLEAVE=true
+
+#picard -Xmx10g SamToFastq I=/data/bioinfo/JC/work/ddcfDNA/${sample}/aln/${sample}.consensusReads.bam \
+#F=/data/bioinfo/JC/work/ddcfDNA/${sample}/aln/${sample}_consensusumi.fastq INTERLEAVE=true
+
+
+#bwa mem -p -t 10 ${hg19} \
+#/data/bioinfo/JC/work/ddcfDNA/${sample}/aln/${sample}_consensusumi.fastq > /data/bioinfo/JC/work/ddcfDNA/${sample}/aln/${sample}_consensusumi.sam
+
+#picard -Xmx4g \
+#MergeBamAlignment \
+#UNMAPPED=/data/bioinfo/JC/work/ddcfDNA/${sample}/aln/${sample}.consensusReads.bam \
+#ALIGNED=/data/bioinfo/JC/work/ddcfDNA/${sample}/aln/${sample}_consensusumi.sam \
+#O=/data/bioinfo/JC/work/ddcfDNA/${sample}/aln/${sample}_final.bam \
+#R=${hg19} \
+#SO=coordinate ALIGNER_PROPER_PAIR_FLAGS=true MAX_GAPS=-1 \
+#ORIENTATIONS=FR VALIDATION_STRINGENCY=SILENT CREATE_INDEX=true
+

@@ -1,0 +1,61 @@
+#!/bin/sh
+# Options for PBS
+#PBS -S /bin/sh
+#PBS -N gatk4_complete
+#PBS -l nodes=2:ncpus=8
+#PBS -l pmem=30gb
+
+
+export PATH=$PATH:/data/home/jole.costanza/gatk-4.1.5.0/
+
+# apps contains python3
+#conda activate apps
+export PATH=${PATH}:/data/apps/anaconda3/envs/apps/bin/
+
+
+# toolkits contains java>8
+#conda activate --stack toolkits
+export PATH=${PATH}:/data/apps/anaconda3/envs/toolkits/bin/
+
+sample=$SAMPLE
+hg19=/data/bioinfo/JC/DB_repository/ref_genomes/homo_sapiens/ucsc/ucsc-hg19-fasta-master/ucsc.hg19.fasta
+
+cd /data/bioinfo/JC/work/ddcfDNA/${sample}/aln
+
+#picard AddOrReplaceReadGroups \
+#      -I ${sample}.sort.MarkDupl.bam \
+#      -O ${sample}.sort.MarkDupl.RG.bam \
+#      -RGID 1 \
+#      -RGLB SureSelectqxt \
+#      -RGPL ILLUMINA \
+#      -RGPU POMI \
+#      -RGSM $sample
+
+gatk --java-options "-Xmx4G" BaseRecalibrator \
+-I ${sample}.sort.MarkDupl.bam \
+-R ${hg19} \
+-O pre_recal_data.table \
+-known-sites /data/bioinfo/JC/work/WES/database_sites/hg19/dbsnp_138.hg19.vcf
+
+gatk --java-options "-Xmx4G" ApplyBQSR \
+-I ${sample}.sort.MarkDupl.bam \
+-R ${hg19} \
+-O ${sample}.sort.MarkDupl.recal.bam \
+-bqsr pre_recal_data.table
+
+
+gatk --java-options "-Xmx4G" HaplotypeCaller \
+    -R ${hg19} \
+    -I ${sample}.sort.MarkDupl.recal.bam \
+    -O variants.${sample}.all.vcf \
+    -L /data/home/jole.costanza/ddcfDNA/ddcfDNA.bed \
+    --create-output-variant-index FALSE
+
+gatk --java-options "-Xmx4G" VariantFiltration \
+-R ${hg19} -V variants.${sample}.all.vcf -O variants.${sample}.all.with_filter.vcf \
+--filter-name "LowCoverage" --filter-expression "DP < 5 " \
+--filter-name "VeryLowQual" --filter-expression "QUAL < 30.0 " \
+--filter-name "LowQual" --filter-expression "QUAL > 30.0 && QUAL < 50.0 " \
+--filter-name "LowQD" --filter-expression "QD < 2.0 " --filter-name "StrandBiasFishers" \
+--filter-expression "FS > 60.0" 
+
